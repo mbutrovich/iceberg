@@ -285,12 +285,8 @@ public class ParquetValueReaders {
   }
 
   /**
-   * Builds a struct reader from the expected fields, in field order. A field present in the file
-   * uses its column reader; a field missing from the file uses a metadata or partition constant, or
-   * its initial default. When the struct has a presence column, the struct reader is wrapped so the
-   * presence column supplies the definition level.
-   *
-   * @param presenceColumns presence columns from {@link ParquetSchemaUtil#presenceColumns}
+   * Builds a struct reader from the expected fields, in field order, using presence columns from
+   * {@link ParquetSchemaUtil#presenceColumns} instead of selecting them for this struct.
    */
   public static <T> ParquetValueReader<T> structReader(
       MessageType fileSchema,

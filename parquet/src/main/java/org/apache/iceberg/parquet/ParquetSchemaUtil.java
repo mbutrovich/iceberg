@@ -154,17 +154,16 @@ public class ParquetSchemaUtil {
   }
 
   /**
-   * Returns the column that shows whether a struct is present, for each projected struct that can
-   * be null and reads no column from the file, keyed by the struct's path.
+   * Returns, for each projected struct that can be null and reads no columns, a column that shows
+   * whether the struct is null.
    *
-   * <p>{@link #pruneColumns(MessageType, Schema)} keeps these columns, and readers built from the
-   * pruned or unpruned file schema find the same columns.
+   * <p>{@link #pruneColumns(MessageType, Schema)} keeps these columns so readers can use them.
    *
    * @param fileSchema a Parquet file schema
    * @param expectedSchema expected schema
    * @return a map from struct path to presence column
-   * @throws IllegalStateException if a struct can be null, no column shows whether it is present,
-   *     and a field has an initial default
+   * @throws IllegalStateException if a struct that can be null has a field with an initial default
+   *     and no column shows whether the struct is null
    */
   public static Map<ColumnPath, ColumnDescriptor> presenceColumns(
       MessageType fileSchema, Schema expectedSchema) {

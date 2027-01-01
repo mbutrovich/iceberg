@@ -38,11 +38,10 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
 /**
- * Selects, for each projected struct that reads none of its columns, a column nested under it that
- * is read only for its definition levels, which show whether the struct is null.
+ * For each projected struct that reads no columns, selects a column under it whose definition
+ * levels show whether the struct is null.
  */
 class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateField> {
-  // prefer a leaf with an id over a variant's metadata, then a leaf under fewer lists and maps
   private static final BinaryOperator<ColumnDescriptor> CHEAPER =
       BinaryOperator.minBy(
           Comparator.nullsLast(
@@ -50,7 +49,7 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
                       (ColumnDescriptor column) -> column.getPrimitiveType().getId() == null)
                   .thenComparingInt(ColumnDescriptor::getMaxRepetitionLevel)));
 
-  /** Whether a field is already read, else the cheapest column under it showing if it is null. */
+  /** Whether any column under a field is read, and otherwise its cheapest column. */
   record CandidateField(boolean isRead, ColumnDescriptor column) {}
 
   private final MessageType fileSchema;
@@ -120,7 +119,7 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
   @Override
   public CandidateField map(
       Types.MapType expected, GroupType map, CandidateField key, CandidateField value) {
-    // a map's key or value can be pruned, and both are kept when either is a presence column
+    // pruning keeps both a map's key and value when either is a presence column
     List<CandidateField> entry = Arrays.asList(key, value);
     return new CandidateField(isAnyRead(entry), cheapestColumn(entry));
   }
@@ -167,11 +166,8 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
     return cheapest;
   }
 
-  /**
-   * Returns whether a group is a variant written without the VARIANT annotation, as Iceberg 1.9
-   * did. The spec requires an id on a variant's group and forbids ids on its metadata and value.
-   */
   private boolean isUnannotatedVariant(GroupType group) {
+    // the spec requires an id on a variant's group and forbids ids on its metadata and value
     return metadata(group) != null
         && (group.containsField(ParquetVariantVisitor.VALUE)
             || group.containsField(ParquetVariantVisitor.TYPED_VALUE));
