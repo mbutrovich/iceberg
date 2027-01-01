@@ -37,6 +37,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
@@ -68,13 +69,15 @@ abstract class BaseParquetReaders<T> {
     if (ParquetSchemaUtil.hasIds(fileSchema)) {
       return (ParquetValueReader<T>)
           TypeWithSchemaVisitor.visit(
-              expectedSchema.asStruct(), fileSchema, new ReadBuilder(fileSchema, idToConstant));
+              expectedSchema.asStruct(),
+              fileSchema,
+              new ReadBuilder(fileSchema, expectedSchema, idToConstant));
     } else {
       return (ParquetValueReader<T>)
           TypeWithSchemaVisitor.visit(
               expectedSchema.asStruct(),
               fileSchema,
-              new FallbackReadBuilder(fileSchema, idToConstant));
+              new FallbackReadBuilder(fileSchema, expectedSchema, idToConstant));
     }
   }
 
@@ -95,8 +98,9 @@ abstract class BaseParquetReaders<T> {
   }
 
   private class FallbackReadBuilder extends ReadBuilder {
-    private FallbackReadBuilder(MessageType type, Map<Integer, ?> idToConstant) {
-      super(type, idToConstant);
+    private FallbackReadBuilder(
+        MessageType type, Schema expectedSchema, Map<Integer, ?> idToConstant) {
+      super(type, expectedSchema, idToConstant);
     }
 
     @Override
@@ -230,10 +234,12 @@ abstract class BaseParquetReaders<T> {
   private class ReadBuilder extends TypeWithSchemaVisitor<ParquetValueReader<?>> {
     private final MessageType type;
     private final Map<Integer, ?> idToConstant;
+    private final Map<ColumnPath, ColumnDescriptor> presenceColumns;
 
-    private ReadBuilder(MessageType type, Map<Integer, ?> idToConstant) {
+    private ReadBuilder(MessageType type, Schema expectedSchema, Map<Integer, ?> idToConstant) {
       this.type = type;
       this.idToConstant = idToConstant;
+      this.presenceColumns = ParquetSchemaUtil.presenceColumns(type, expectedSchema);
     }
 
     @Override
@@ -269,7 +275,8 @@ abstract class BaseParquetReaders<T> {
           readersById,
           idToConstant,
           BaseParquetReaders.this::convertConstant,
-          readers -> createStructReader(readers, expected, fieldId(struct)));
+          readers -> createStructReader(readers, expected, fieldId(struct)),
+          presenceColumns);
     }
 
     @Override

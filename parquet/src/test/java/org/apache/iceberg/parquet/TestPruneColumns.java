@@ -644,13 +644,14 @@ public class TestPruneColumns {
     Type value = Types.optional(PrimitiveTypeName.BINARY).named("value");
     Type groupWithId = Types.optionalGroup().addField(metadata).id(3).named("inner");
     Type variantWithoutId = Types.optionalGroup().addField(metadata).addField(value).named("inner");
-    ImmutableList<NestedField> expected =
-        ImmutableList.of(NestedField.optional(9, "added", IntegerType.get()));
+    Schema projection =
+        new Schema(
+            NestedField.optional(
+                1, "s", StructType.of(NestedField.optional(9, "added", IntegerType.get()))));
 
     for (MessageType fileSchema :
         ImmutableList.of(struct(metadata, value), struct(groupWithId), struct(variantWithoutId))) {
-      assertThat(ParquetSchemaUtil.presenceColumn(fileSchema, new String[] {"s"}, expected))
-          .isNull();
+      assertThat(ParquetSchemaUtil.presenceColumns(fileSchema, projection)).isEmpty();
     }
   }
 
