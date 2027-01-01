@@ -63,6 +63,7 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type.Repetition;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -170,12 +171,13 @@ class TestVectorizedStructReader {
 
   @Test
   void fileWithoutFieldIdsReadsStructLikeRowReader() throws IOException {
-    assertStructNullsMatchRowReader(writeWithoutFieldIds(), STRUCT_SCHEMA, ImmutableMap.of());
+    assertStructNullsMatchRowReader(
+        writeWithoutFieldIds(Repetition.OPTIONAL), STRUCT_SCHEMA, ImmutableMap.of());
   }
 
   @Test
   void structInFileWithoutFieldIdsRejectsInitialDefault() throws IOException {
-    File dataFile = writeWithoutFieldIds();
+    File dataFile = writeWithoutFieldIds(Repetition.OPTIONAL);
     Schema readSchema =
         structSchema(
             StructType.of(
@@ -193,6 +195,29 @@ class TestVectorizedStructReader {
     assertThatThrownBy(() -> readStructNulls(dataFile, readSchema, ImmutableMap.of()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(message);
+  }
+
+  @Test
+  void requiredStructInFileWithoutFieldIdsAppliesInitialDefault() throws IOException {
+    File dataFile = writeWithoutFieldIds(Repetition.REQUIRED);
+    Schema readSchema =
+        new Schema(
+            NestedField.required(
+                1,
+                "s",
+                StructType.of(
+                    NestedField.optional("added")
+                        .withId(3)
+                        .ofType(IntegerType.get())
+                        .withInitialDefault(Literal.of(7))
+                        .build())));
+
+    assertThat(readRows(dataFile, readSchema, ImmutableMap.of()))
+        .hasSize(NUM_ROWS)
+        .allSatisfy(row -> assertThat(((Record) row.get(0)).getField("added")).isEqualTo(7));
+    assertThat(readStructNulls(dataFile, readSchema, ImmutableMap.of()))
+        .hasSize(NUM_ROWS)
+        .containsOnly(false);
   }
 
   @Test
@@ -271,10 +296,11 @@ class TestVectorizedStructReader {
     }
   }
 
-  private File writeWithoutFieldIds() throws IOException {
+  // writes NUM_ROWS rows where an optional s is null on every third row
+  private File writeWithoutFieldIds(Repetition structRepetition) throws IOException {
     MessageType fileSchema =
         Types.buildMessage()
-            .optionalGroup()
+            .group(structRepetition)
             .optional(PrimitiveTypeName.INT64)
             .named("id")
             .named("s")
@@ -287,7 +313,7 @@ class TestVectorizedStructReader {
       SimpleGroupFactory factory = new SimpleGroupFactory(fileSchema);
       for (int row = 0; row < NUM_ROWS; row++) {
         Group record = factory.newGroup();
-        if (row % 3 != 0) {
+        if (structRepetition == Repetition.REQUIRED || row % 3 != 0) {
           record.addGroup("s").append("id", (long) row);
         }
 

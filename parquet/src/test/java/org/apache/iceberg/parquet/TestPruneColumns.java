@@ -40,6 +40,7 @@ import org.apache.parquet.column.schema.EdgeInterpolationAlgorithm;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
@@ -578,6 +579,62 @@ public class TestPruneColumns {
   }
 
   @Test
+  public void testNestedStructsWithoutProjectedLeaves() {
+    MessageType fileSchema =
+        MessageTypeParser.parseMessageType(
+            """
+            message table {
+              optional group outer = 1 {
+                optional int32 a = 2;
+                optional group inner = 3 {
+                  optional group values (LIST) = 4 {
+                    repeated group list {
+                      optional int32 element = 5;
+                    }
+                  }
+                  optional group point = 6 {
+                    optional int32 no_id;
+                    optional int32 x = 7;
+                    optional int32 y = 8;
+                  }
+                }
+              }
+            }
+            """);
+
+    // the file has no column for inner.added, the only projected leaf
+    Schema projection =
+        new Schema(
+            NestedField.optional(
+                1,
+                "outer",
+                StructType.of(
+                    NestedField.optional(
+                        3,
+                        "inner",
+                        StructType.of(NestedField.optional(9, "added", IntegerType.get()))))));
+
+    MessageType expected =
+        MessageTypeParser.parseMessageType(
+            """
+            message table {
+              optional group outer = 1 {
+                optional group inner = 3 {
+                  optional group point = 6 {
+                    optional int32 x = 7;
+                  }
+                }
+              }
+            }
+            """);
+
+    MessageType actual = ParquetSchemaUtil.pruneColumns(fileSchema, projection);
+    assertThat(actual)
+        .as("One leaf that is not repeated must show whether both structs are null")
+        .isEqualTo(expected);
+  }
+
+  @Test
   public void testLeafInGroupWithoutIdKeepsPresenceColumn() {
     // the readers match a field by its id, so they do not read the leaves under these groups
     Type list = Types.optionalList().element(buildVariantType(4, "element")).named("list");
@@ -651,7 +708,7 @@ public class TestPruneColumns {
 
     for (MessageType fileSchema :
         ImmutableList.of(struct(metadata, value), struct(groupWithId), struct(variantWithoutId))) {
-      assertThat(ParquetSchemaUtil.presenceColumns(fileSchema, projection)).isEmpty();
+      assertThat(ParquetSchemaUtil.pruneColumns(fileSchema, projection)).isEqualTo(struct());
     }
   }
 

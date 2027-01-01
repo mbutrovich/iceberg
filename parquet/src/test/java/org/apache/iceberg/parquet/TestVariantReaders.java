@@ -35,6 +35,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.InternalReader;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.OutputFile;
@@ -46,6 +47,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.types.Types.IntegerType;
 import org.apache.iceberg.types.Types.NestedField;
+import org.apache.iceberg.types.Types.StructType;
 import org.apache.iceberg.types.Types.VariantType;
 import org.apache.iceberg.variants.PhysicalType;
 import org.apache.iceberg.variants.ShreddedObject;
@@ -1458,6 +1460,56 @@ public class TestVariantReaders {
         .isNotSameAs(p2);
   }
 
+  @Test
+  public void testAddedFieldInStructWithOnlyUnannotatedVariant() throws IOException {
+    GroupType variantType =
+        Types.buildGroup(Type.Repetition.OPTIONAL)
+            .id(3)
+            .required(PrimitiveTypeName.BINARY)
+            .named("metadata")
+            .required(PrimitiveTypeName.BINARY)
+            .named("value")
+            .named("data");
+    GroupType structType = Types.optionalGroup().addField(variantType).id(2).named("s");
+    MessageType parquetSchema = parquetSchema(structType);
+
+    GenericRecord variant =
+        record(
+            variantType,
+            Map.of("metadata", serialize(EMPTY_METADATA), "value", serialize(Variants.of(34))));
+    List<GenericRecord> records =
+        ImmutableList.of(
+            record(
+                parquetSchema, Map.of("id", 1, "s", record(structType, Map.of("data", variant)))),
+            record(parquetSchema, Map.of("id", 2)),
+            record(parquetSchema, Map.of("id", 3, "s", record(structType, Map.of()))));
+
+    Schema readSchema =
+        new Schema(
+            NestedField.required(1, "id", IntegerType.get()),
+            NestedField.optional(
+                2,
+                "s",
+                StructType.of(
+                    NestedField.optional("added")
+                        .withId(4)
+                        .ofType(IntegerType.get())
+                        .withInitialDefault(Literal.of(7))
+                        .build())));
+
+    List<Record> actual = writeAndRead(parquetSchema, records, readSchema);
+    assertThat(actual).hasSameSizeAs(records);
+    for (int i = 0; i < records.size(); i += 1) {
+      Record struct = (Record) actual.get(i).getField("s");
+      if (records.get(i).get("s") == null) {
+        assertThat(struct).as("s at row %s", i).isNull();
+      } else {
+        assertThat(struct).as("s at row %s", i).isNotNull();
+        assertThat(struct.getField("added")).as("s.added at row %s", i).isEqualTo(7);
+      }
+    }
+  }
+
   private static ByteBuffer serialize(VariantValue value) {
     ByteBuffer buffer = ByteBuffer.allocate(value.sizeInBytes()).order(ByteOrder.LITTLE_ENDIAN);
     value.writeTo(buffer, 0);
@@ -1513,6 +1565,12 @@ public class TestVariantReaders {
 
   static List<Record> writeAndRead(MessageType parquetSchema, List<GenericRecord> records)
       throws IOException {
+    return writeAndRead(parquetSchema, records, SCHEMA);
+  }
+
+  private static List<Record> writeAndRead(
+      MessageType parquetSchema, List<GenericRecord> records, Schema readSchema)
+      throws IOException {
     OutputFile outputFile = new InMemoryOutputFile();
 
     try (ParquetWriter<GenericRecord> writer =
@@ -1524,8 +1582,8 @@ public class TestVariantReaders {
 
     try (CloseableIterable<Record> reader =
         Parquet.read(outputFile.toInputFile())
-            .project(SCHEMA)
-            .createReaderFunc(fileSchema -> InternalReader.create(SCHEMA, fileSchema))
+            .project(readSchema)
+            .createReaderFunc(fileSchema -> InternalReader.create(readSchema, fileSchema))
             .build()) {
       return Lists.newArrayList(reader);
     }
