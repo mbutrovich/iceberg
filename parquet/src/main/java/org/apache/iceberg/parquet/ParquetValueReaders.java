@@ -281,7 +281,7 @@ public class ParquetValueReaders {
         idToConstant,
         convertConstant,
         newStructReader,
-        PresenceColumns.select(fileSchema, structPath, expectedFields));
+        PresenceSelector.select(fileSchema, structPath, expectedFields));
   }
 
   /**
