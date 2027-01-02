@@ -41,6 +41,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.variants.Variant;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -56,6 +57,7 @@ public class VectorizedReaderBuilder extends TypeWithSchemaVisitor<VectorizedRea
   private final boolean setArrowValidityVector;
   private final Function<List<VectorizedReader<?>>, VectorizedReader<?>> readerFactory;
   private final BiFunction<org.apache.iceberg.types.Type, Object, Object> convert;
+  private final Map<ColumnPath, ColumnDescriptor> presenceColumns;
 
   public VectorizedReaderBuilder(
       Schema expectedSchema,
@@ -105,6 +107,7 @@ public class VectorizedReaderBuilder extends TypeWithSchemaVisitor<VectorizedRea
     this.idToConstant = idToConstant;
     this.readerFactory = readerFactory;
     this.convert = convert;
+    this.presenceColumns = ParquetSchemaUtil.presenceColumns(parquetSchema, expectedSchema);
   }
 
   @Override
@@ -199,11 +202,7 @@ public class VectorizedReaderBuilder extends TypeWithSchemaVisitor<VectorizedRea
 
     int structDefinitionLevel = parquetSchema.getMaxDefinitionLevel(currentPath());
 
-    // PresenceColumnSelector keeps this column in the projection
-    ColumnDescriptor presence =
-        readsFileField(expected, groupType, fieldReaders)
-            ? null
-            : ParquetSchemaUtil.presenceColumn(parquetSchema, currentPath(), expected.fields());
+    ColumnDescriptor presence = presenceColumns.get(ColumnPath.get(currentPath()));
     VectorizedArrowReader.PresenceReader presenceReader = null;
     if (presence != null) {
       presenceReader = new VectorizedArrowReader.PresenceReader(presence);
@@ -235,20 +234,6 @@ public class VectorizedReaderBuilder extends TypeWithSchemaVisitor<VectorizedRea
                 field.getName(), Arrays.toString(currentPath())));
       }
     }
-  }
-
-  private static boolean readsFileField(
-      Types.StructType expected, GroupType struct, List<VectorizedReader<?>> fieldReaders) {
-    for (int pos = 0; pos < struct.getFieldCount(); pos += 1) {
-      Type field = struct.getType(pos);
-      if (field.getId() != null
-          && fieldReaders.get(pos) != null
-          && expected.field(field.getId().intValue()) != null) {
-        return true;
-      }
-    }
-
-    return false;
   }
 
   @Override

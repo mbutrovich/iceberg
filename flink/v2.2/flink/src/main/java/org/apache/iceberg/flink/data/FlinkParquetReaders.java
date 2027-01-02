@@ -51,6 +51,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ArrayUtil;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -72,16 +73,20 @@ public class FlinkParquetReaders {
       Schema expectedSchema, MessageType fileSchema, Map<Integer, ?> idToConstant) {
     return (ParquetValueReader<RowData>)
         TypeWithSchemaVisitor.visit(
-            expectedSchema.asStruct(), fileSchema, new ReadBuilder(fileSchema, idToConstant));
+            expectedSchema.asStruct(),
+            fileSchema,
+            new ReadBuilder(fileSchema, expectedSchema, idToConstant));
   }
 
   private static class ReadBuilder extends TypeWithSchemaVisitor<ParquetValueReader<?>> {
     private final MessageType type;
     private final Map<Integer, ?> idToConstant;
+    private final Map<ColumnPath, ColumnDescriptor> presenceColumns;
 
-    ReadBuilder(MessageType type, Map<Integer, ?> idToConstant) {
+    ReadBuilder(MessageType type, Schema expectedSchema, Map<Integer, ?> idToConstant) {
       this.type = type;
       this.idToConstant = idToConstant;
+      this.presenceColumns = ParquetSchemaUtil.presenceColumns(type, expectedSchema);
     }
 
     @Override
@@ -120,7 +125,8 @@ public class FlinkParquetReaders {
           readersById,
           idToConstant,
           RowDataUtil::convertConstant,
-          RowDataReader::new);
+          RowDataReader::new,
+          presenceColumns);
     }
 
     @Override

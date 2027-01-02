@@ -51,6 +51,7 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.UUIDUtil;
 import org.apache.iceberg.variants.Variant;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -83,19 +84,21 @@ public class SparkParquetReaders {
     if (ParquetSchemaUtil.hasIds(fileSchema)) {
       return (ParquetValueReader<InternalRow>)
           TypeWithSchemaVisitor.visit(
-              expectedSchema.asStruct(), fileSchema, new ReadBuilder(fileSchema, idToConstant));
+              expectedSchema.asStruct(),
+              fileSchema,
+              new ReadBuilder(fileSchema, expectedSchema, idToConstant));
     } else {
       return (ParquetValueReader<InternalRow>)
           TypeWithSchemaVisitor.visit(
               expectedSchema.asStruct(),
               fileSchema,
-              new FallbackReadBuilder(fileSchema, idToConstant));
+              new FallbackReadBuilder(fileSchema, expectedSchema, idToConstant));
     }
   }
 
   private static class FallbackReadBuilder extends ReadBuilder {
-    FallbackReadBuilder(MessageType type, Map<Integer, ?> idToConstant) {
-      super(type, idToConstant);
+    FallbackReadBuilder(MessageType type, Schema expectedSchema, Map<Integer, ?> idToConstant) {
+      super(type, expectedSchema, idToConstant);
     }
 
     @Override
@@ -125,10 +128,12 @@ public class SparkParquetReaders {
   private static class ReadBuilder extends TypeWithSchemaVisitor<ParquetValueReader<?>> {
     private final MessageType type;
     private final Map<Integer, ?> idToConstant;
+    private final Map<ColumnPath, ColumnDescriptor> presenceColumns;
 
-    ReadBuilder(MessageType type, Map<Integer, ?> idToConstant) {
+    ReadBuilder(MessageType type, Schema expectedSchema, Map<Integer, ?> idToConstant) {
       this.type = type;
       this.idToConstant = idToConstant;
+      this.presenceColumns = ParquetSchemaUtil.presenceColumns(type, expectedSchema);
     }
 
     @Override
@@ -163,7 +168,8 @@ public class SparkParquetReaders {
           readersById,
           idToConstant,
           SparkUtil::internalToSpark,
-          InternalRowReader::new);
+          InternalRowReader::new,
+          presenceColumns);
     }
 
     @Override

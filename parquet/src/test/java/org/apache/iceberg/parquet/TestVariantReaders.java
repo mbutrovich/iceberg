@@ -26,17 +26,22 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.InternalTestHelpers;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.InternalReader;
+import org.apache.iceberg.data.parquet.InternalWriter;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
@@ -45,7 +50,11 @@ import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Streams;
 import org.apache.iceberg.types.Types.IntegerType;
+import org.apache.iceberg.types.Types.ListType;
+import org.apache.iceberg.types.Types.MapType;
 import org.apache.iceberg.types.Types.NestedField;
+import org.apache.iceberg.types.Types.StringType;
+import org.apache.iceberg.types.Types.StructType;
 import org.apache.iceberg.types.Types.VariantType;
 import org.apache.iceberg.variants.PhysicalType;
 import org.apache.iceberg.variants.ShreddedObject;
@@ -75,6 +84,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.FieldSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class TestVariantReaders {
   private static final Schema SCHEMA =
@@ -1458,6 +1468,161 @@ public class TestVariantReaders {
         .isNotSameAs(p2);
   }
 
+  @Test
+  public void testAddedFieldInStructWithOnlyUnannotatedVariant() throws IOException {
+    GroupType variantType =
+        Types.buildGroup(Type.Repetition.OPTIONAL)
+            .id(3)
+            .required(PrimitiveTypeName.BINARY)
+            .named("metadata")
+            .required(PrimitiveTypeName.BINARY)
+            .named("value")
+            .named("data");
+    GroupType structType = Types.optionalGroup().addField(variantType).id(2).named("s");
+    MessageType parquetSchema = parquetSchema(structType);
+
+    GenericRecord variant =
+        record(
+            variantType,
+            Map.of("metadata", serialize(EMPTY_METADATA), "value", serialize(Variants.of(34))));
+    List<GenericRecord> records =
+        ImmutableList.of(
+            record(
+                parquetSchema, Map.of("id", 1, "s", record(structType, Map.of("data", variant)))),
+            record(parquetSchema, Map.of("id", 2)),
+            record(parquetSchema, Map.of("id", 3, "s", record(structType, Map.of()))));
+
+    Schema readSchema =
+        new Schema(
+            NestedField.required(1, "id", IntegerType.get()),
+            NestedField.optional(
+                2,
+                "s",
+                StructType.of(
+                    NestedField.optional("added")
+                        .withId(4)
+                        .ofType(IntegerType.get())
+                        .withInitialDefault(Literal.of(7))
+                        .build())));
+
+    List<Record> actual = writeAndRead(parquetSchema, records, readSchema);
+    assertThat(actual).hasSameSizeAs(records);
+    for (int i = 0; i < records.size(); i += 1) {
+      Record struct = (Record) actual.get(i).getField("s");
+      if (records.get(i).get("s") == null) {
+        assertThat(struct).as("s at row %s", i).isNull();
+      } else {
+        assertThat(struct).as("s at row %s", i).isNotNull();
+        assertThat(struct.getField("added")).as("s.added at row %s", i).isEqualTo(7);
+      }
+    }
+  }
+
+  @Test
+  public void testProjectNestedVariantWithoutSiblings() throws IOException {
+    NestedField data = NestedField.required(3, "data", VariantType.get());
+    Schema writeSchema =
+        new Schema(
+            NestedField.optional(
+                1, "s", StructType.of(NestedField.optional(2, "pad", StringType.get()), data)));
+    Schema readSchema = new Schema(NestedField.optional(1, "s", StructType.of(data)));
+    Variant variant = Variant.of(Variants.emptyMetadata(), Variants.of(34));
+
+    Record nested = record(writeSchema.findType("s").asStructType());
+    Record row = record(writeSchema.asStruct());
+    List<Record> rows =
+        ImmutableList.of(
+            row.copy("s", nested.copy("pad", "a", "data", variant)),
+            row.copy(),
+            row.copy("s", nested.copy("data", variant)));
+
+    List<Record> actual = writeAndRead(writeSchema, rows, readSchema);
+
+    Record readRow = record(readSchema.asStruct());
+    Record readNested = record(readSchema.findType("s").asStructType());
+    Record withVariant = readRow.copy("s", readNested.copy("data", variant));
+    List<Record> expected = ImmutableList.of(withVariant, readRow.copy(), withVariant);
+    assertThat(actual).hasSameSizeAs(expected);
+    for (int i = 0; i < expected.size(); i += 1) {
+      InternalTestHelpers.assertEquals(readSchema.asStruct(), expected.get(i), actual.get(i));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testAddedFieldInStructWithOnlyVariants(boolean hasDefault) throws IOException {
+    Schema writeSchema =
+        new Schema(
+            NestedField.optional(1, "s", variantStruct(2)),
+            NestedField.optional(3, "l", ListType.ofOptional(4, variantStruct(5))),
+            NestedField.optional(
+                6, "m", MapType.ofOptional(7, 8, IntegerType.get(), variantStruct(9))));
+    Integer defaultValue = hasDefault ? 7 : null;
+    StructType readStruct = addedFieldStruct(10, defaultValue);
+    StructType readElement = addedFieldStruct(11, defaultValue);
+    StructType readValue = addedFieldStruct(12, defaultValue);
+    Schema readSchema =
+        new Schema(
+            NestedField.optional(1, "s", readStruct),
+            NestedField.optional(3, "l", ListType.ofOptional(4, readElement)),
+            NestedField.optional(6, "m", MapType.ofOptional(7, 8, IntegerType.get(), readValue)));
+
+    Variant variant = Variant.of(Variants.emptyMetadata(), Variants.of(34));
+    Record row = record(writeSchema.asStruct());
+    Record struct = record(variantStruct(2));
+    Record element = record(variantStruct(5));
+    Record value = record(variantStruct(9));
+    List<Record> rows =
+        ImmutableList.of(
+            row.copy(
+                ImmutableMap.of(
+                    "s", struct.copy("data", variant),
+                    "l", Arrays.asList(element.copy("data", variant), null, element.copy()),
+                    "m", ImmutableMap.of(1, value.copy("data", variant)))),
+            row.copy(),
+            row.copy(
+                ImmutableMap.of(
+                    "s", struct.copy(), "l", ImmutableList.of(), "m", ImmutableMap.of())));
+
+    List<Record> actual = writeAndRead(writeSchema, rows, readSchema);
+
+    Record readRow = record(readSchema.asStruct());
+    Record addedStruct = record(readStruct);
+    addedStruct.setField("added", defaultValue);
+    Record addedElement = record(readElement);
+    addedElement.setField("added", defaultValue);
+    Record addedValue = record(readValue);
+    addedValue.setField("added", defaultValue);
+    assertThat(actual)
+        .containsExactly(
+            readRow.copy(
+                ImmutableMap.of(
+                    "s", addedStruct,
+                    "l", Arrays.asList(addedElement, null, addedElement),
+                    "m", ImmutableMap.of(1, addedValue))),
+            readRow.copy(),
+            readRow.copy(
+                ImmutableMap.of(
+                    "s", addedStruct, "l", ImmutableList.of(), "m", ImmutableMap.of())));
+  }
+
+  private static StructType variantStruct(int id) {
+    return StructType.of(NestedField.optional(id, "data", VariantType.get()));
+  }
+
+  private static StructType addedFieldStruct(int id, Integer defaultValue) {
+    NestedField.Builder field = NestedField.optional("added").withId(id).ofType(IntegerType.get());
+    if (defaultValue != null) {
+      field.withInitialDefault(Literal.of(defaultValue));
+    }
+
+    return StructType.of(field.build());
+  }
+
+  private static Record record(StructType struct) {
+    return org.apache.iceberg.data.GenericRecord.create(struct);
+  }
+
   private static ByteBuffer serialize(VariantValue value) {
     ByteBuffer buffer = ByteBuffer.allocate(value.sizeInBytes()).order(ByteOrder.LITTLE_ENDIAN);
     value.writeTo(buffer, 0);
@@ -1513,6 +1678,12 @@ public class TestVariantReaders {
 
   static List<Record> writeAndRead(MessageType parquetSchema, List<GenericRecord> records)
       throws IOException {
+    return writeAndRead(parquetSchema, records, SCHEMA);
+  }
+
+  private static List<Record> writeAndRead(
+      MessageType parquetSchema, List<GenericRecord> records, Schema readSchema)
+      throws IOException {
     OutputFile outputFile = new InMemoryOutputFile();
 
     try (ParquetWriter<GenericRecord> writer =
@@ -1524,8 +1695,29 @@ public class TestVariantReaders {
 
     try (CloseableIterable<Record> reader =
         Parquet.read(outputFile.toInputFile())
-            .project(SCHEMA)
-            .createReaderFunc(fileSchema -> InternalReader.create(SCHEMA, fileSchema))
+            .project(readSchema)
+            .createReaderFunc(fileSchema -> InternalReader.create(readSchema, fileSchema))
+            .build()) {
+      return Lists.newArrayList(reader);
+    }
+  }
+
+  private static List<Record> writeAndRead(Schema writeSchema, List<Record> rows, Schema readSchema)
+      throws IOException {
+    OutputFile outputFile = new InMemoryOutputFile();
+    try (FileAppender<Record> writer =
+        Parquet.write(outputFile)
+            .schema(writeSchema)
+            .createWriterFunc(
+                fileSchema -> InternalWriter.create(writeSchema.asStruct(), fileSchema))
+            .build()) {
+      writer.addAll(rows);
+    }
+
+    try (CloseableIterable<Record> reader =
+        Parquet.read(outputFile.toInputFile())
+            .project(readSchema)
+            .createReaderFunc(fileSchema -> InternalReader.create(readSchema, fileSchema))
             .build()) {
       return Lists.newArrayList(reader);
     }

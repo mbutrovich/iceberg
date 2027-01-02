@@ -20,14 +20,17 @@ package org.apache.iceberg.arrow.vectorized;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Named.named;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.IntFunction;
 import java.util.function.ObjIntConsumer;
+import java.util.stream.Stream;
 import org.apache.iceberg.Files;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.GenericRecord;
@@ -63,10 +66,13 @@ import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type.Repetition;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class TestVectorizedStructReader {
@@ -92,26 +98,40 @@ class TestVectorizedStructReader {
         .hasMessage("Vectorized reads are not supported yet for struct fields");
   }
 
-  @Test
-  void booleanPresenceLeafOnV2Pages() throws IOException {
-    assertStructNullsFromUnprojectedLeaf(
-        BooleanType.get(), row -> row % 2 == 0, WriterVersion.PARQUET_2_0);
+  private static Stream<Arguments> presenceLeaves() {
+    IntFunction<Object> booleanValue = row -> row % 2 == 0;
+    IntFunction<Object> geometryValue = row -> ByteBuffer.wrap(RandomUtil.wkbPoint(row, row * 2.0));
+    IntFunction<Object> variantValue = row -> Variant.of(Variants.metadata(), Variants.of(row));
+    return Stream.of(
+        Arguments.of(named("boolean", BooleanType.get()), booleanValue, WriterVersion.PARQUET_2_0),
+        Arguments.of(
+            named("geometry", GeometryType.crs84()), geometryValue, WriterVersion.PARQUET_1_0),
+        Arguments.of(named("variant", VariantType.get()), variantValue, WriterVersion.PARQUET_1_0));
   }
 
-  @Test
-  void geometryPresenceLeaf() throws IOException {
-    assertStructNullsFromUnprojectedLeaf(
-        GeometryType.crs84(),
-        row -> ByteBuffer.wrap(RandomUtil.wkbPoint(row, row * 2.0)),
-        WriterVersion.PARQUET_1_0);
-  }
+  @ParameterizedTest
+  @MethodSource("presenceLeaves")
+  void structNullsFromUnprojectedLeaf(
+      Type leafType, IntFunction<Object> leafValue, WriterVersion writerVersion)
+      throws IOException {
+    StructType writeStruct = StructType.of(NestedField.optional(2, "leaf", leafType));
+    File dataFile =
+        write(
+            writeStruct,
+            (struct, row) -> struct.setField("leaf", leafValue.apply(row)),
+            writerVersion);
 
-  @Test
-  void variantMetadataPresenceLeaf() throws IOException {
-    assertStructNullsFromUnprojectedLeaf(
-        VariantType.get(),
-        row -> Variant.of(Variants.metadata(), Variants.of(row)),
-        WriterVersion.PARQUET_1_0);
+    // project only a field the file does not have, so presence comes from the unprojected leaf
+    Schema readSchema =
+        structSchema(StructType.of(NestedField.optional(3, "added", IntegerType.get())));
+    List<Boolean> structNulls = readStructNulls(dataFile, readSchema, ImmutableMap.of());
+
+    assertThat(structNulls).hasSize(NUM_ROWS);
+    for (int row = 0; row < NUM_ROWS; row++) {
+      assertThat(structNulls.get(row))
+          .as("struct null flag at row %s", row)
+          .isEqualTo(row % 3 == 0);
+    }
   }
 
   @Test
@@ -132,15 +152,17 @@ class TestVectorizedStructReader {
                     .ofType(IntegerType.get())
                     .withInitialDefault(Literal.of(7))
                     .build()));
-    assertStructNullsMatchRowReader(dataFile, readSchema, ImmutableMap.of());
+    assertNullOnEveryThirdRow(dataFile, readSchema);
 
     List<Record> rows = readRows(dataFile, readSchema, ImmutableMap.of());
+    List<Object> vectorizedAdded =
+        readVectorized(dataFile, readSchema, ImmutableMap.of(), (batch, idx) -> firstChild(batch));
     for (int row = 0; row < NUM_ROWS; row++) {
-      Record struct = (Record) rows.get(row).get(0);
-      if (row % 3 == 0) {
-        assertThat(struct).isNull();
-      } else {
-        assertThat(struct.getField("added")).isEqualTo(7);
+      if (row % 3 != 0) {
+        assertThat(((Record) rows.get(row).get(0)).getField("added"))
+            .as("s.added at row %s", row)
+            .isEqualTo(7);
+        assertThat(vectorizedAdded.get(row)).as("vectorized s.added at row %s", row).isEqualTo(7);
       }
     }
   }
@@ -170,12 +192,13 @@ class TestVectorizedStructReader {
 
   @Test
   void fileWithoutFieldIdsReadsStructLikeRowReader() throws IOException {
-    assertStructNullsMatchRowReader(writeWithoutFieldIds(), STRUCT_SCHEMA, ImmutableMap.of());
+    assertStructNullsMatchRowReader(
+        writeWithoutFieldIds(Repetition.OPTIONAL), STRUCT_SCHEMA, ImmutableMap.of());
   }
 
   @Test
   void structInFileWithoutFieldIdsRejectsInitialDefault() throws IOException {
-    File dataFile = writeWithoutFieldIds();
+    File dataFile = writeWithoutFieldIds(Repetition.OPTIONAL);
     Schema readSchema =
         structSchema(
             StructType.of(
@@ -193,6 +216,29 @@ class TestVectorizedStructReader {
     assertThatThrownBy(() -> readStructNulls(dataFile, readSchema, ImmutableMap.of()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(message);
+  }
+
+  @Test
+  void requiredStructInFileWithoutFieldIdsAppliesInitialDefault() throws IOException {
+    File dataFile = writeWithoutFieldIds(Repetition.REQUIRED);
+    Schema readSchema =
+        new Schema(
+            NestedField.required(
+                1,
+                "s",
+                StructType.of(
+                    NestedField.optional("added")
+                        .withId(3)
+                        .ofType(IntegerType.get())
+                        .withInitialDefault(Literal.of(7))
+                        .build())));
+
+    assertThat(readRows(dataFile, readSchema, ImmutableMap.of()))
+        .hasSize(NUM_ROWS)
+        .allSatisfy(row -> assertThat(((Record) row.get(0)).getField("added")).isEqualTo(7));
+    assertThat(readStructNulls(dataFile, readSchema, ImmutableMap.of()))
+        .hasSize(NUM_ROWS)
+        .containsOnly(false);
   }
 
   @Test
@@ -248,33 +294,28 @@ class TestVectorizedStructReader {
     }
   }
 
-  private void assertStructNullsFromUnprojectedLeaf(
-      Type leafType, IntFunction<Object> leafValue, WriterVersion writerVersion)
-      throws IOException {
-    StructType writeStruct = StructType.of(NestedField.optional(2, "leaf", leafType));
-    File dataFile =
-        write(
-            writeStruct,
-            (struct, row) -> struct.setField("leaf", leafValue.apply(row)),
-            writerVersion);
-
-    // project only a field the file does not have, so presence comes from the unprojected leaf
-    Schema readSchema =
-        structSchema(StructType.of(NestedField.optional(3, "added", IntegerType.get())));
+  private void assertNullOnEveryThirdRow(File dataFile, Schema readSchema) throws IOException {
+    List<Record> rows = readRows(dataFile, readSchema, ImmutableMap.of());
     List<Boolean> structNulls = readStructNulls(dataFile, readSchema, ImmutableMap.of());
 
+    assertThat(rows).hasSize(NUM_ROWS);
     assertThat(structNulls).hasSize(NUM_ROWS);
     for (int row = 0; row < NUM_ROWS; row++) {
+      boolean expectedNull = row % 3 == 0;
+      assertThat(rows.get(row).get(0) == null)
+          .as("s is null at row %s", row)
+          .isEqualTo(expectedNull);
       assertThat(structNulls.get(row))
-          .as("struct null flag at row %s", row)
-          .isEqualTo(row % 3 == 0);
+          .as("vectorized s is null at row %s", row)
+          .isEqualTo(expectedNull);
     }
   }
 
-  private File writeWithoutFieldIds() throws IOException {
+  // writes NUM_ROWS rows where an optional s is null on every third row
+  private File writeWithoutFieldIds(Repetition structRepetition) throws IOException {
     MessageType fileSchema =
         Types.buildMessage()
-            .optionalGroup()
+            .group(structRepetition)
             .optional(PrimitiveTypeName.INT64)
             .named("id")
             .named("s")
@@ -287,7 +328,7 @@ class TestVectorizedStructReader {
       SimpleGroupFactory factory = new SimpleGroupFactory(fileSchema);
       for (int row = 0; row < NUM_ROWS; row++) {
         Group record = factory.newGroup();
-        if (row % 3 != 0) {
+        if (structRepetition == Repetition.REQUIRED || row % 3 != 0) {
           record.addGroup("s").append("id", (long) row);
         }
 
@@ -347,7 +388,20 @@ class TestVectorizedStructReader {
 
   private static List<Boolean> readStructNulls(
       File dataFile, Schema readSchema, Map<Integer, ?> constants) throws IOException {
-    List<Boolean> structNulls = Lists.newArrayList();
+    return readVectorized(
+        dataFile,
+        readSchema,
+        constants,
+        (batch, idx) -> isAllNull(batch) || batch.nullabilityHolder().isNullAt(idx) == 1);
+  }
+
+  private static <T> List<T> readVectorized(
+      File dataFile,
+      Schema readSchema,
+      Map<Integer, ?> constants,
+      BiFunction<VectorHolder, Integer, T> valueAt)
+      throws IOException {
+    List<T> values = Lists.newArrayList();
     try (CloseableIterable<VectorHolder> batches =
         Parquet.read(Files.localInput(dataFile))
             .project(readSchema)
@@ -360,17 +414,23 @@ class TestVectorizedStructReader {
                         new StructReaderBuilder(readSchema, fileSchema, constants)))
             .build()) {
       for (VectorHolder batch : batches) {
-        boolean allNull =
-            batch instanceof VectorHolder.ConstantVectorHolder
-                && ((VectorHolder.ConstantVectorHolder<?>) batch).getConstant() == null;
-        NullabilityHolder nulls = batch.nullabilityHolder();
         for (int idx = 0; idx < batch.numValues(); idx++) {
-          structNulls.add(allNull || nulls.isNullAt(idx) == 1);
+          values.add(valueAt.apply(batch, idx));
         }
       }
     }
 
-    return structNulls;
+    return values;
+  }
+
+  private static boolean isAllNull(VectorHolder batch) {
+    return batch instanceof VectorHolder.ConstantVectorHolder
+        && ((VectorHolder.ConstantVectorHolder<?>) batch).getConstant() == null;
+  }
+
+  private static Object firstChild(VectorHolder batch) {
+    VectorHolder child = ((VectorHolder.StructVectorHolder) batch).childHolders().get(0);
+    return ((VectorHolder.ConstantVectorHolder<?>) child).getConstant();
   }
 
   private static class StructReaderBuilder extends VectorizedReaderBuilder {

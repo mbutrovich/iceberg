@@ -18,16 +18,14 @@
  */
 package org.apache.iceberg.parquet;
 
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.mapping.NameMapping;
-import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
-import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
@@ -146,176 +144,30 @@ public class ParquetSchemaUtil {
   public static MessageType pruneColumns(MessageType fileSchema, Schema expectedSchema) {
     // column order must match the incoming type, so it doesn't matter that the ids are unordered
     Set<Integer> selectedIds = TypeUtil.getProjectedIds(expectedSchema);
-    // retain one real leaf under each struct that projects no file columns, only constants like
-    // default values or no fields at all, so its definition level still shows whether the struct
-    // is present
-    PresenceColumnSelector presenceColumns = new PresenceColumnSelector(fileSchema, selectedIds);
-    TypeWithSchemaVisitor.visit(expectedSchema.asStruct(), fileSchema, presenceColumns);
+    Set<ColumnPath> presencePaths =
+        presenceColumns(fileSchema, expectedSchema).values().stream()
+            .map(column -> ColumnPath.get(column.getPath()))
+            .collect(Collectors.toSet());
     return (MessageType)
         TypeWithSchemaVisitor.visit(
-            expectedSchema.asStruct(),
-            fileSchema,
-            new PruneColumns(selectedIds, presenceColumns.paths()));
+            expectedSchema.asStruct(), fileSchema, new PruneColumns(selectedIds, presencePaths));
   }
 
   /**
-   * Selects one leaf under each projected struct that would otherwise retain no file leaf, because
-   * its fields are all constants or it has no fields. That leaf's definition level is what still
-   * shows whether the struct is present.
+   * Returns, for each projected struct that can be null and reads no columns, a column that shows
+   * whether the struct is null.
    *
-   * <p>Each method returns whether a leaf under the type is read. The readers do not read a type
-   * without an expected type, even if its id is selected.
-   */
-  private static class PresenceColumnSelector extends TypeWithSchemaVisitor<Boolean> {
-    private final MessageType fileSchema;
-    private final Set<Integer> selectedIds;
-    // paths, not ids, because a variant's leaves have no ids
-    private final Set<ColumnPath> paths = Sets.newHashSet();
-
-    private PresenceColumnSelector(MessageType fileSchema, Set<Integer> selectedIds) {
-      this.fileSchema = fileSchema;
-      this.selectedIds = selectedIds;
-    }
-
-    private Set<ColumnPath> paths() {
-      return paths;
-    }
-
-    @Override
-    public Boolean struct(Types.StructType expected, GroupType struct, List<Boolean> fields) {
-      boolean readsLeaf = fields.contains(true);
-      if (expected == null || readsLeaf) {
-        return readsLeaf;
-      }
-
-      ColumnDescriptor presence = selectPresenceColumn(fileSchema, currentPath());
-      if (presence == null) {
-        return false;
-      }
-
-      paths.add(ColumnPath.get(presence.getPath()));
-      return true;
-    }
-
-    @Override
-    public Boolean list(Types.ListType expected, GroupType list, Boolean element) {
-      return element;
-    }
-
-    @Override
-    public Boolean map(Types.MapType expected, GroupType map, Boolean key, Boolean value) {
-      return Boolean.TRUE.equals(key) || Boolean.TRUE.equals(value);
-    }
-
-    @Override
-    public Boolean variant(Types.VariantType expected, GroupType variantGroup, Boolean result) {
-      // a variant's leaves have no ids, so its group's id shows whether they are read
-      return expected != null && isSelected(variantGroup);
-    }
-
-    @Override
-    public Boolean primitive(
-        org.apache.iceberg.types.Type.PrimitiveType expected, PrimitiveType primitive) {
-      return expected != null && isSelected(primitive);
-    }
-
-    private boolean isSelected(Type type) {
-      return type.getId() != null && selectedIds.contains(type.getId().intValue());
-    }
-  }
-
-  /**
-   * Returns the leaf column whose definition level shows whether the struct at a path is present.
-   * Call it only when none of the struct's projected fields is read from the file.
-   *
-   * <p>The column can be under a nested struct, list, or map. Under a list or map it can hold
-   * several values for one struct value, and the first value's definition level gives the struct's
-   * presence. Under a variant it is the {@code metadata} column, which is always required.
+   * <p>{@link #pruneColumns(MessageType, Schema)} keeps these columns so readers can use them.
    *
    * @param fileSchema a Parquet file schema
-   * @param path the path of the struct in the file schema
-   * @param expectedFields the struct's projected fields
-   * @return the presence column, or null if the struct and every group above it are required, or if
-   *     no leaf column under it has a field ID or is a variant's metadata
-   * @throws IllegalStateException if the struct can be null, there is no presence column, and a
-   *     field has an initial default
+   * @param expectedSchema expected schema
+   * @return a map from struct path to presence column
+   * @throws IllegalStateException if a struct that can be null has a field with an initial default
+   *     and no column shows whether the struct is null
    */
-  public static ColumnDescriptor presenceColumn(
-      MessageType fileSchema, String[] path, List<Types.NestedField> expectedFields) {
-    if (fileSchema.getMaxDefinitionLevel(path) <= 0) {
-      return null;
-    }
-
-    ColumnDescriptor presence = selectPresenceColumn(fileSchema, path);
-    Preconditions.checkState(
-        presence != null
-            || expectedFields.stream().noneMatch(field -> field.initialDefault() != null),
-        "Cannot apply initial default, no leaf column tracks whether struct at %s is present",
-        Arrays.toString(path));
-    return presence;
-  }
-
-  private static ColumnDescriptor selectPresenceColumn(MessageType fileSchema, String[] path) {
-    if (fileSchema.getMaxDefinitionLevel(path) <= 0) {
-      return null;
-    }
-
-    return leafColumns(fileSchema, path).stream()
-        .min(
-            Comparator.comparing(
-                    (ColumnDescriptor column) -> column.getPrimitiveType().getId() == null)
-                .thenComparingInt(ColumnDescriptor::getMaxRepetitionLevel))
-        .orElse(null);
-  }
-
-  /** Returns the leaf columns with ids, and the metadata of variants, under the given path. */
-  private static List<ColumnDescriptor> leafColumns(MessageType fileSchema, String[] path) {
-    List<ColumnDescriptor> columns = Lists.newArrayList();
-    for (ColumnDescriptor column : fileSchema.getColumns()) {
-      String[] columnPath = column.getPath();
-      if (columnPath.length <= path.length) {
-        continue;
-      }
-
-      if (column.getPrimitiveType().getId() == null
-          && !isVariantMetadata(fileSchema, path, columnPath)) {
-        continue;
-      }
-
-      boolean under = true;
-      for (int i = 0; i < path.length; i += 1) {
-        if (!path[i].equals(columnPath[i])) {
-          under = false;
-          break;
-        }
-      }
-
-      if (under) {
-        columns.add(column);
-      }
-    }
-
-    return columns;
-  }
-
-  /**
-   * Returns whether a column without an id is the metadata of a variant under the struct at a path.
-   *
-   * <p>Iceberg 1.9 wrote variants without the VARIANT annotation, so this relies on the ids. The
-   * spec requires an id on a variant's group and forbids ids on its metadata and value.
-   */
-  private static boolean isVariantMetadata(
-      MessageType fileSchema, String[] structPath, String[] columnPath) {
-    int parentLength = columnPath.length - 1;
-    if (parentLength <= structPath.length
-        || !ParquetVariantVisitor.METADATA.equals(columnPath[parentLength])) {
-      return false;
-    }
-
-    GroupType parent = fileSchema.getType(Arrays.copyOf(columnPath, parentLength)).asGroupType();
-    return parent.getId() != null
-        && (parent.containsField(ParquetVariantVisitor.VALUE)
-            || parent.containsField(ParquetVariantVisitor.TYPED_VALUE));
+  public static Map<ColumnPath, ColumnDescriptor> presenceColumns(
+      MessageType fileSchema, Schema expectedSchema) {
+    return PresenceColumnSelector.selectColumns(fileSchema, expectedSchema);
   }
 
   /**

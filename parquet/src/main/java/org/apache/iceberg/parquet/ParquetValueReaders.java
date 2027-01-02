@@ -48,6 +48,7 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.UUIDUtil;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.page.PageReadStore;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -272,6 +273,30 @@ public class ParquetValueReaders {
       Map<Integer, ?> idToConstant,
       BiFunction<org.apache.iceberg.types.Type, Object, Object> convertConstant,
       Function<List<ParquetValueReader<?>>, ParquetValueReader<T>> newStructReader) {
+    return structReader(
+        fileSchema,
+        structPath,
+        expectedFields,
+        readersById,
+        idToConstant,
+        convertConstant,
+        newStructReader,
+        PresenceColumnSelector.selectColumns(fileSchema, structPath, expectedFields));
+  }
+
+  /**
+   * Builds a struct reader from the expected fields, in field order, using presence columns from
+   * {@link ParquetSchemaUtil#presenceColumns} instead of selecting them for this struct.
+   */
+  public static <T> ParquetValueReader<T> structReader(
+      MessageType fileSchema,
+      String[] structPath,
+      List<Types.NestedField> expectedFields,
+      Map<Integer, ParquetValueReader<?>> readersById,
+      Map<Integer, ?> idToConstant,
+      BiFunction<org.apache.iceberg.types.Type, Object, Object> convertConstant,
+      Function<List<ParquetValueReader<?>>, ParquetValueReader<T>> newStructReader,
+      Map<ColumnPath, ColumnDescriptor> presenceColumns) {
     int constantDefinitionLevel = fileSchema.getMaxDefinitionLevel(structPath);
 
     List<ParquetValueReader<?>> readers = Lists.newArrayListWithExpectedSize(expectedFields.size());
@@ -283,12 +308,7 @@ public class ParquetValueReaders {
     }
 
     ParquetValueReader<T> reader = newStructReader.apply(readers);
-    if (expectedFields.stream().anyMatch(field -> readersById.containsKey(field.fieldId()))) {
-      return reader;
-    }
-
-    ColumnDescriptor presence =
-        ParquetSchemaUtil.presenceColumn(fileSchema, structPath, expectedFields);
+    ColumnDescriptor presence = presenceColumns.get(ColumnPath.get(structPath));
     return presence == null
         ? reader
         : new PresenceReader<>(reader, presence, fileSchema.getMaxRepetitionLevel(structPath));
