@@ -45,7 +45,7 @@ import org.apache.parquet.schema.PrimitiveType;
  * its definition levels, so when the projection includes none of them, this keeps one nested leaf
  * to read them.
  */
-class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.ValuePresence> {
+class PresenceColumnSelector extends TypeWithSchemaVisitor<PresenceColumnSelector.ValuePresence> {
   private static final BinaryOperator<ColumnDescriptor> CHEAPER =
       BinaryOperator.minBy(
           Comparator.nullsLast(
@@ -73,26 +73,28 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.ValuePrese
   private final Set<Integer> selectedIds;
   private final Map<ColumnPath, ColumnDescriptor> presenceColumns = Maps.newHashMap();
 
-  private PresenceSelector(MessageType fileSchema, Set<Integer> selectedIds) {
+  private PresenceColumnSelector(MessageType fileSchema, Set<Integer> selectedIds) {
     this.fileSchema = fileSchema;
     this.selectedIds = selectedIds;
   }
 
-  static Map<ColumnPath, ColumnDescriptor> select(MessageType fileSchema, Schema expectedSchema) {
-    PresenceSelector selector =
-        new PresenceSelector(fileSchema, TypeUtil.getProjectedIds(expectedSchema));
+  static Map<ColumnPath, ColumnDescriptor> selectColumns(
+      MessageType fileSchema, Schema expectedSchema) {
+    PresenceColumnSelector selector =
+        new PresenceColumnSelector(fileSchema, TypeUtil.getProjectedIds(expectedSchema));
     TypeWithSchemaVisitor.visit(expectedSchema.asStruct(), fileSchema, selector);
     return selector.presenceColumns;
   }
 
-  static Map<ColumnPath, ColumnDescriptor> select(
+  static Map<ColumnPath, ColumnDescriptor> selectColumns(
       MessageType fileSchema, String[] structPath, List<Types.NestedField> expectedFields) {
     if (fileSchema.getMaxDefinitionLevel(structPath) <= 0) {
       return ImmutableMap.of();
     }
 
     Types.StructType struct = Types.StructType.of(expectedFields);
-    PresenceSelector selector = new PresenceSelector(fileSchema, TypeUtil.getProjectedIds(struct));
+    PresenceColumnSelector selector =
+        new PresenceColumnSelector(fileSchema, TypeUtil.getProjectedIds(struct));
     for (String name : structPath) {
       selector.fieldNames.push(name);
     }

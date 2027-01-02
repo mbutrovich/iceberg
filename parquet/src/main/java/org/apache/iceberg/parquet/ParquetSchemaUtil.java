@@ -167,7 +167,7 @@ public class ParquetSchemaUtil {
    */
   public static Map<ColumnPath, ColumnDescriptor> presenceColumns(
       MessageType fileSchema, Schema expectedSchema) {
-    return PresenceSelector.select(fileSchema, expectedSchema);
+    return PresenceColumnSelector.selectColumns(fileSchema, expectedSchema);
   }
 
   /**
