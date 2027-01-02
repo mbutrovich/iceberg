@@ -46,7 +46,7 @@ import org.apache.parquet.schema.PrimitiveType;
  * to read them.
  */
 class PresenceColumnSelector extends TypeWithSchemaVisitor<PresenceColumnSelector.ValuePresence> {
-  private static final BinaryOperator<ColumnDescriptor> CHEAPER =
+  private static final BinaryOperator<ColumnDescriptor> PREFERRED_COLUMN =
       BinaryOperator.minBy(
           Comparator.nullsLast(
               Comparator.comparing(
@@ -186,7 +186,7 @@ class PresenceColumnSelector extends TypeWithSchemaVisitor<PresenceColumnSelecto
       if (presence == Known.INSTANCE) {
         return Known.INSTANCE;
       } else if (presence instanceof Knowable knowable) {
-        column = CHEAPER.apply(column, knowable.column());
+        column = PREFERRED_COLUMN.apply(column, knowable.column());
       }
     }
 
