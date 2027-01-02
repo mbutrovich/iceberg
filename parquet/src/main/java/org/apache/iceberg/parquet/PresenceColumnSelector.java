@@ -38,12 +38,12 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
 /**
- * Picks the presence columns shared by pruning and the readers.
+ * Selects presence columns, the leaves whose definition levels show whether the containing struct
+ * value is null.
  *
- * <p>A field added with an {@code initial-default} takes its default only where its parent struct
- * is present, so a null struct is correctly read as null. Only a struct's nested leaf columns carry
- * its definition levels, so when the projection includes none of them, this keeps one nested leaf
- * to read them.
+ * <p>When the projection includes no column nested in a struct, this keeps one nested leaf as its
+ * presence column. That keeps a null struct correctly surfaced as null, since a field added with an
+ * {@code initial-default} takes its default only where its parent struct is present.
  */
 class PresenceColumnSelector extends TypeWithSchemaVisitor<PresenceColumnSelector.ValuePresence> {
   private static final BinaryOperator<ColumnDescriptor> PREFERRED_COLUMN =
