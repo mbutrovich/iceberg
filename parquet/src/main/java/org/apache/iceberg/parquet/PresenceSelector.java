@@ -37,11 +37,8 @@ import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
-/**
- * For each projected struct that reads no columns, selects a column under it whose definition
- * levels show whether the struct is null.
- */
-class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateField> {
+/** Presence column: the column that tells, row by row, whether a struct's value is present. */
+class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.ValuePresence> {
   private static final BinaryOperator<ColumnDescriptor> CHEAPER =
       BinaryOperator.minBy(
           Comparator.nullsLast(
@@ -49,8 +46,20 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
                       (ColumnDescriptor column) -> column.getPrimitiveType().getId() == null)
                   .thenComparingInt(ColumnDescriptor::getMaxRepetitionLevel)));
 
-  /** Whether any column under a field is read, and otherwise its cheapest column. */
-  record CandidateField(boolean isRead, ColumnDescriptor column) {}
+  sealed interface ValuePresence permits Known, Knowable, Unknowable {}
+
+  /** A column under the value is already read. */
+  enum Known implements ValuePresence {
+    INSTANCE
+  }
+
+  /** Reading the column would tell whether the value is present. */
+  record Knowable(ColumnDescriptor column) implements ValuePresence {}
+
+  /** No column under the value can tell whether it is present. */
+  enum Unknowable implements ValuePresence {
+    INSTANCE
+  }
 
   private final MessageType fileSchema;
   private final Set<Integer> selectedIds;
@@ -85,58 +94,68 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
   }
 
   @Override
-  public CandidateField struct(
-      Types.StructType expected, GroupType struct, List<CandidateField> fields) {
+  public ValuePresence struct(
+      Types.StructType expected, GroupType struct, List<ValuePresence> fields) {
     if (expected == null && isUnannotatedVariant(struct)) {
-      return new CandidateField(false, metadata(struct));
+      return new Knowable(metadata(struct));
     }
 
-    boolean isRead = isAnyRead(fields);
-    ColumnDescriptor column = cheapestColumn(fields);
+    ValuePresence presence = presenceOf(fields);
     String[] path = currentPath();
-    if (expected == null || isRead || fileSchema.getMaxDefinitionLevel(path) <= 0) {
-      return new CandidateField(isRead, column);
+    if (expected == null
+        || presence == Known.INSTANCE
+        || fileSchema.getMaxDefinitionLevel(path) <= 0) {
+      return presence;
+    }
+
+    if (presence instanceof Knowable knowable) {
+      presenceColumns.put(ColumnPath.get(path), knowable.column());
+      return Known.INSTANCE;
     }
 
     Preconditions.checkState(
-        column != null
-            || expected.fields().stream().noneMatch(field -> field.initialDefault() != null),
+        expected.fields().stream().noneMatch(field -> field.initialDefault() != null),
         "Cannot apply initial default, no leaf column tracks whether struct at %s is present",
         Arrays.toString(path));
-    if (column == null) {
-      return new CandidateField(false, null);
-    }
-
-    presenceColumns.put(ColumnPath.get(path), column);
-    return new CandidateField(true, column);
+    return presence;
   }
 
   @Override
-  public CandidateField list(Types.ListType expected, GroupType list, CandidateField element) {
+  public ValuePresence list(Types.ListType expected, GroupType list, ValuePresence element) {
     return element;
   }
 
   @Override
-  public CandidateField map(
-      Types.MapType expected, GroupType map, CandidateField key, CandidateField value) {
+  public ValuePresence map(
+      Types.MapType expected, GroupType map, ValuePresence key, ValuePresence value) {
     // pruning keeps both a map's key and value when either is a presence column
-    List<CandidateField> entry = Arrays.asList(key, value);
-    return new CandidateField(isAnyRead(entry), cheapestColumn(entry));
+    return presenceOf(
+        List.of(
+            key != null ? key : Unknowable.INSTANCE, value != null ? value : Unknowable.INSTANCE));
   }
 
   @Override
-  public CandidateField variant(
-      Types.VariantType expected, GroupType variant, CandidateField result) {
+  public ValuePresence variant(
+      Types.VariantType expected, GroupType variant, ValuePresence result) {
     // a variant's leaves have no ids, so its group's id shows whether they are read
-    return new CandidateField(expected != null && isSelected(variant), metadata(variant));
+    if (expected != null && isSelected(variant)) {
+      return Known.INSTANCE;
+    }
+
+    ColumnDescriptor metadata = metadata(variant);
+    return metadata != null ? new Knowable(metadata) : Unknowable.INSTANCE;
   }
 
   @Override
-  public CandidateField primitive(Type.PrimitiveType expected, PrimitiveType primitive) {
+  public ValuePresence primitive(Type.PrimitiveType expected, PrimitiveType primitive) {
+    if (expected != null && isSelected(primitive)) {
+      return Known.INSTANCE;
+    }
+
     // the readers match a column by its id, so a leaf without one cannot be a presence column
-    ColumnDescriptor column =
-        primitive.getId() != null ? fileSchema.getColumnDescription(currentPath()) : null;
-    return new CandidateField(expected != null && isSelected(primitive), column);
+    return primitive.getId() != null
+        ? new Knowable(fileSchema.getColumnDescription(currentPath()))
+        : Unknowable.INSTANCE;
   }
 
   private boolean isSelected(org.apache.parquet.schema.Type type) {
@@ -151,19 +170,17 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.CandidateF
         : null;
   }
 
-  private static boolean isAnyRead(List<CandidateField> candidates) {
-    return candidates.stream().anyMatch(candidate -> candidate != null && candidate.isRead());
-  }
-
-  private static ColumnDescriptor cheapestColumn(List<CandidateField> candidates) {
-    ColumnDescriptor cheapest = null;
-    for (CandidateField candidate : candidates) {
-      if (candidate != null) {
-        cheapest = CHEAPER.apply(cheapest, candidate.column());
+  private static ValuePresence presenceOf(List<ValuePresence> presences) {
+    ColumnDescriptor column = null;
+    for (ValuePresence presence : presences) {
+      if (presence == Known.INSTANCE) {
+        return Known.INSTANCE;
+      } else if (presence instanceof Knowable knowable) {
+        column = CHEAPER.apply(column, knowable.column());
       }
     }
 
-    return cheapest;
+    return column != null ? new Knowable(column) : Unknowable.INSTANCE;
   }
 
   private boolean isUnannotatedVariant(GroupType group) {
