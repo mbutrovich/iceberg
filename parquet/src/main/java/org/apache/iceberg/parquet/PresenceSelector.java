@@ -37,7 +37,14 @@ import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
-/** Presence column: the column that tells, row by row, whether a struct's value is present. */
+/**
+ * Picks the presence columns shared by pruning and the readers.
+ *
+ * <p>A field added with an {@code initial-default} takes its default only where its parent struct
+ * is present, so a null struct is correctly read as null. Only a struct's nested leaf columns carry
+ * its definition levels, so when the projection includes none of them, this keeps one nested leaf
+ * to read them.
+ */
 class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.ValuePresence> {
   private static final BinaryOperator<ColumnDescriptor> CHEAPER =
       BinaryOperator.minBy(
@@ -46,17 +53,18 @@ class PresenceSelector extends TypeWithSchemaVisitor<PresenceSelector.ValuePrese
                       (ColumnDescriptor column) -> column.getPrimitiveType().getId() == null)
                   .thenComparingInt(ColumnDescriptor::getMaxRepetitionLevel)));
 
+  /** Whether a value's presence in each row can be read from the file. */
   sealed interface ValuePresence permits Known, Knowable, Unknowable {}
 
-  /** A column under the value is already read. */
+  /** A column nested in the value is already read. */
   enum Known implements ValuePresence {
     INSTANCE
   }
 
-  /** Reading the column would tell whether the value is present. */
+  /** Reading this column would tell whether the value is present. */
   record Knowable(ColumnDescriptor column) implements ValuePresence {}
 
-  /** No column under the value can tell whether it is present. */
+  /** No column nested in the value can tell whether it is present. */
   enum Unknowable implements ValuePresence {
     INSTANCE
   }
